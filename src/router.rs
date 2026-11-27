@@ -4,10 +4,10 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use reqwest::Client;
@@ -19,6 +19,10 @@ use crate::{
     error::MeshError,
     jobs::{JobManager, JobRecord, JobSpec},
     peer::{NodeHealth, PeerRegistry, PeerSnapshot},
+    swarm::{
+        execute_local_bt_action, fanout_to_peers, is_offset_cached, parse_range_start,
+        FanoutRequest, FanoutResponse,
+    },
 };
 
 /// Shared application state for all `omesh` handlers.
@@ -52,6 +56,15 @@ pub struct StreamCheckDto {
     /// Origin tier that will serve this stream (`"ostore"`, `"peer:<id>"`, `"local-bt"`, `"miss"`).
     #[serde(default)]
     pub source: String,
+    /// True when the requested byte `offset` is already cached on disk at this node.
+    #[serde(default)]
+    pub offset_cached: bool,
+}
+
+#[derive(Deserialize)]
+struct ProbeQuery {
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 /// Build the `axum::Router` for `omesh`.
@@ -60,6 +73,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/mesh/nodes", get(list_nodes))
         .route("/mesh/probe/{hash}", get(probe_local))
+        .route("/mesh/bt/fanout", post(bt_fanout))
         .route("/mesh/jobs", get(list_jobs).post(submit_job))
         .route("/mesh/jobs/{id}", get(get_job))
         .route("/api/check/{hash}", get(check_stream))
@@ -153,11 +167,30 @@ async fn submit_job(
     Ok(Json(rec))
 }
 
+async fn bt_fanout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FanoutRequest>,
+) -> Result<Json<FanoutResponse>, MeshError> {
+    require_token(&state.config, &headers)?;
+    let is_hop = headers.contains_key("x-omesh-hop");
+    if is_hop {
+        if let Some(bt_url) = state.config.bt_url.as_deref() {
+            execute_local_bt_action(&state.client, bt_url, &req).await?;
+            return Ok(Json(FanoutResponse { dispatched: 1 }));
+        }
+        return Ok(Json(FanoutResponse { dispatched: 0 }));
+    }
+    let dispatched = fanout_to_peers(&state.client, &state.config, &state.peers, &req).await;
+    Ok(Json(FanoutResponse { dispatched }))
+}
+
 /// Local-only probe called by remote peers to avoid multi-hop proxy loops.
 async fn probe_local(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(raw_hash): AxumPath<String>,
+    Query(query): Query<ProbeQuery>,
 ) -> Result<Json<StreamCheckDto>, MeshError> {
     require_token(&state.config, &headers)?;
     let hash = normalize_hash(&raw_hash)
@@ -166,7 +199,7 @@ async fn probe_local(
     if let Some(hit) = probe_ostore(&state, &hash).await {
         return Ok(Json(hit));
     }
-    if let Some(hit) = probe_local_bt(&state, &hash).await {
+    if let Some(hit) = probe_local_bt(&state, &hash, query.offset).await {
         return Ok(Json(hit));
     }
     Ok(Json(empty_check(hash)))
@@ -187,18 +220,19 @@ async fn check_stream(
         return Ok(no_store_json(hit));
     }
 
-    // L2: healthy 1-2ms peer edge nodes (single hop only).
+    // Race local BT and healthy 1-5ms peers in parallel; return whichever is head_ready first.
+    let local = probe_local_bt(&state, &hash, None).await;
+    if let Some(hit) = local.as_ref().filter(|d| d.head_ready) {
+        return Ok(no_store_json(hit.clone()));
+    }
     if !is_hop {
-        if let Some(hit) = probe_peers(&state, &hash).await {
+        if let Some(hit) = probe_peers(&state, &hash, None).await {
             return Ok(no_store_json(hit));
         }
     }
-
-    // L4: local xstream_bt fallback.
-    if let Some(hit) = probe_local_bt(&state, &hash).await {
+    if let Some(hit) = local {
         return Ok(no_store_json(hit));
     }
-
     Ok(no_store_json(empty_check(hash)))
 }
 
@@ -211,6 +245,7 @@ async fn stream_video(
     let hash = normalize_hash(&raw_hash)
         .ok_or_else(|| MeshError::InvalidInput("invalid info-hash".to_string()))?;
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let range_start = parse_range_start(range_hdr);
     let is_hop = headers.contains_key("x-omesh-hop");
 
     // 1. Try ostore CDN directly (30+ MB/s HTTP Range, zero BT overhead).
@@ -232,21 +267,31 @@ async fn stream_video(
         }
     }
 
-    // 2. Try healthy 1-2ms peer edge nodes that report head_ready.
-    if !is_hop {
-        if let Some((peer_id, peer_url)) = find_ready_peer(&state, &hash).await {
-            let url = format!("{peer_url}/stream/{hash}");
-            let mut req = state.client.get(&url).header("x-omesh-hop", "1");
-            if let Some(tok) = &state.config.token {
-                req = req.bearer_auth(tok);
+    // 2. Offset-aware routing across local BT and 4-5ms peer edge nodes.
+    if !is_hop && !state.peers.healthy_peers().is_empty() {
+        let local_ready = probe_local_bt(&state, &hash, range_start).await;
+        let local_has_bytes = local_ready.as_ref().is_some_and(|d| {
+            if range_start.is_some() {
+                d.offset_cached
+            } else {
+                d.head_ready
             }
-            if let Some(r) = range_hdr {
-                req = req.header(header::RANGE, r);
-            }
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
-                    debug!(hash = %hash, peer = %peer_id, "serving stream from peer edge");
-                    return Ok(proxy_stream_response(resp, &format!("peer:{peer_id}")));
+        });
+        if !local_has_bytes {
+            if let Some((peer_id, peer_url)) = find_best_peer(&state, &hash, range_start).await {
+                let url = format!("{peer_url}/stream/{hash}");
+                let mut req = state.client.get(&url).header("x-omesh-hop", "1");
+                if let Some(tok) = &state.config.token {
+                    req = req.bearer_auth(tok);
+                }
+                if let Some(r) = range_hdr {
+                    req = req.header(header::RANGE, r);
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
+                        debug!(hash = %hash, peer = %peer_id, "serving stream from peer edge");
+                        return Ok(proxy_stream_response(resp, &format!("peer:{peer_id}")));
+                    }
                 }
             }
         }
@@ -311,6 +356,7 @@ fn empty_check(hash: String) -> StreamCheckDto {
         size: 0,
         mime: "video/mp4".to_string(),
         source: "miss".to_string(),
+        offset_cached: false,
     }
 }
 
@@ -343,10 +389,23 @@ async fn probe_ostore(state: &AppState, hash: &str) -> Option<StreamCheckDto> {
         size,
         mime: "video/mp4".to_string(),
         source: "ostore".to_string(),
+        offset_cached: true,
     })
 }
 
-async fn probe_local_bt(state: &AppState, hash: &str) -> Option<StreamCheckDto> {
+#[derive(Deserialize)]
+struct BtSegmentStatus {
+    #[serde(default)]
+    video_size: u64,
+    #[serde(default)]
+    piece_segments: Vec<(f64, f64, u8)>,
+}
+
+async fn probe_local_bt(
+    state: &AppState,
+    hash: &str,
+    offset: Option<u64>,
+) -> Option<StreamCheckDto> {
     let bt_url = state.config.bt_url.as_deref()?;
     let resp = state
         .client
@@ -360,48 +419,115 @@ async fn probe_local_bt(state: &AppState, hash: &str) -> Option<StreamCheckDto> 
     }
     let mut dto = resp.json::<StreamCheckDto>().await.ok()?;
     dto.source = "local-bt".to_string();
+    if let Some(off) = offset {
+        if dto.head_ready {
+            if let Ok(st_resp) = state
+                .client
+                .get(format!("{bt_url}/torrent/status/{hash}"))
+                .timeout(Duration::from_millis(300))
+                .send()
+                .await
+            {
+                if let Ok(st) = st_resp.json::<BtSegmentStatus>().await {
+                    dto.offset_cached = is_offset_cached(&st.piece_segments, st.video_size, off);
+                }
+            }
+        }
+    }
     Some(dto)
 }
 
-async fn probe_peers(state: &AppState, hash: &str) -> Option<StreamCheckDto> {
-    for peer in state.peers.healthy_peers() {
-        let url = format!("{}/mesh/probe/{hash}", peer.url);
-        let mut req = state.client.get(&url).timeout(Duration::from_millis(500));
-        if let Some(tok) = &state.config.token {
-            req = req.bearer_auth(tok);
-        }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(mut dto) = resp.json::<StreamCheckDto>().await {
-                    if dto.head_ready {
-                        dto.source = format!("peer:{}", peer.id);
-                        return Some(dto);
-                    }
-                }
+async fn probe_peers(state: &AppState, hash: &str, offset: Option<u64>) -> Option<StreamCheckDto> {
+    let peers = state.peers.healthy_peers();
+    if peers.is_empty() {
+        return None;
+    }
+    let mut tasks = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let client = state.client.clone();
+        let token = state.config.token.clone();
+        let url = match offset {
+            Some(off) => format!("{}/mesh/probe/{hash}?offset={off}", peer.url),
+            None => format!("{}/mesh/probe/{hash}", peer.url),
+        };
+        tasks.push(tokio::spawn(async move {
+            let mut req = client.get(&url).timeout(Duration::from_millis(450));
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let mut dto = resp.json::<StreamCheckDto>().await.ok()?;
+            if dto.head_ready {
+                dto.source = format!("peer:{}", peer.id);
+                Some(dto)
+            } else {
+                None
+            }
+        }));
+    }
+    let mut fallback: Option<StreamCheckDto> = None;
+    for t in tasks {
+        if let Ok(Some(dto)) = t.await {
+            if offset.is_none() || dto.offset_cached {
+                return Some(dto);
+            }
+            if fallback.is_none() {
+                fallback = Some(dto);
             }
         }
     }
-    None
+    fallback
 }
 
-async fn find_ready_peer(state: &AppState, hash: &str) -> Option<(String, String)> {
-    for peer in state.peers.healthy_peers() {
-        let url = format!("{}/mesh/probe/{hash}", peer.url);
-        let mut req = state.client.get(&url).timeout(Duration::from_millis(400));
-        if let Some(tok) = &state.config.token {
-            req = req.bearer_auth(tok);
-        }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(dto) = resp.json::<StreamCheckDto>().await {
-                    if dto.head_ready {
-                        return Some((peer.id, peer.url));
-                    }
-                }
+async fn find_best_peer(
+    state: &AppState,
+    hash: &str,
+    offset: Option<u64>,
+) -> Option<(String, String)> {
+    let peers = state.peers.healthy_peers();
+    if peers.is_empty() {
+        return None;
+    }
+    let mut tasks = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let client = state.client.clone();
+        let token = state.config.token.clone();
+        let url = match offset {
+            Some(off) => format!("{}/mesh/probe/{hash}?offset={off}", peer.url),
+            None => format!("{}/mesh/probe/{hash}", peer.url),
+        };
+        tasks.push(tokio::spawn(async move {
+            let mut req = client.get(&url).timeout(Duration::from_millis(350));
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let dto = resp.json::<StreamCheckDto>().await.ok()?;
+            if dto.head_ready {
+                Some((peer.id, peer.url, dto.offset_cached))
+            } else {
+                None
+            }
+        }));
+    }
+    let mut fallback: Option<(String, String)> = None;
+    for t in tasks {
+        if let Ok(Some((id, url, off_ok))) = t.await {
+            if offset.is_none() || off_ok {
+                return Some((id, url));
+            }
+            if fallback.is_none() {
+                fallback = Some((id, url));
             }
         }
     }
-    None
+    fallback
 }
 
 fn free_disk_for_path(path: &Path) -> u64 {

@@ -5,3 +5,4 @@ pub mod error;
 pub mod jobs;
 pub mod peer;
 pub mod router;
+pub mod swarm;
