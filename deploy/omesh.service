@@ -1,0 +1,17 @@
+[Unit]
+Description=omesh Compute & HTTP Range CDN Edge Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/ostore.env
+EnvironmentFile=/etc/omesh.env
+Environment=RUST_LOG=omesh=info
+ExecStart=/usr/local/bin/omesh
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
