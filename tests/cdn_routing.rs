@@ -103,9 +103,32 @@ async fn ostore_cdn_hit_beats_bt_and_streams_range() {
     let omesh_url = spawn_mock_mesh(&hash).await;
     let client = Client::new();
 
-    // 1. /api/check hits ostore CDN.
+    // 0. /api/check and /stream enforce Bearer auth when OMESH_TOKEN is set.
+    let unauth_check = client
+        .get(format!("{omesh_url}/api/check/{hash}"))
+        .send()
+        .await
+        .expect("unauth check");
+    assert_eq!(
+        unauth_check.status(),
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated /api/check must be rejected"
+    );
+    let unauth_stream = client
+        .get(format!("{omesh_url}/stream/{hash}"))
+        .send()
+        .await
+        .expect("unauth stream");
+    assert_eq!(
+        unauth_stream.status(),
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated /stream must be rejected"
+    );
+
+    // 1. /api/check hits ostore CDN with valid Bearer token.
     let check: StreamCheckDto = client
         .get(format!("{omesh_url}/api/check/{hash}"))
+        .bearer_auth("secret-tok")
         .send()
         .await
         .expect("check request")
@@ -119,6 +142,7 @@ async fn ostore_cdn_hit_beats_bt_and_streams_range() {
     // 2. /stream serves Range from ostore with X-Omesh-Source header.
     let stream_resp = client
         .get(format!("{omesh_url}/stream/{hash}"))
+        .bearer_auth("secret-tok")
         .header(header::RANGE, "bytes=0-3")
         .send()
         .await

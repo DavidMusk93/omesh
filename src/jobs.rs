@@ -17,6 +17,12 @@ use tokio::{fs, io::AsyncWriteExt, process::Command};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
+#[derive(Clone, Copy)]
+enum WorkerNeed {
+    Any,
+    BtCapable,
+}
+
 #[derive(Deserialize)]
 struct BtStatus {
     video_file: Option<String>,
@@ -49,6 +55,16 @@ pub enum JobSpec {
         /// Destination object path inside `ostore` (defaults to overwriting `source_path`).
         #[serde(default)]
         dest_path: Option<String>,
+        /// Optional target node (`"local"`, `"auto"`, or a specific peer ID).
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// Add a magnet to a BT-enabled worker, wait for completion, faststart-remux, and archive to `ostore`.
+    BtArchive {
+        /// 40-char hex `BitTorrent` info-hash.
+        hash: String,
+        /// Magnet URI to fetch via the worker's `xstream_bt`.
+        magnet: String,
         /// Optional target node (`"local"`, `"auto"`, or a specific peer ID).
         #[serde(default)]
         target: Option<String>,
@@ -145,29 +161,45 @@ impl JobManager {
     /// Returns [`MeshError::InvalidInput`] for invalid hashes or paths, or [`MeshError::Upstream`]
     /// if remote dispatch fails.
     pub async fn submit(&self, spec: JobSpec) -> Result<JobRecord, MeshError> {
-        let target = match &spec {
+        let (target, need) = match &spec {
             JobSpec::FaststartArchive { hash, target } => {
                 if normalize_hash(hash).is_none() {
                     return Err(MeshError::InvalidInput(
                         "invalid 40-char hex hash".to_string(),
                     ));
                 }
-                target.as_deref()
+                (target.as_deref(), WorkerNeed::Any)
             }
             JobSpec::FaststartOstore {
                 source_path,
+                dest_path,
                 target,
-                ..
             } => {
-                if source_path.trim().is_empty() || source_path.contains("..") {
-                    return Err(MeshError::InvalidInput("invalid source_path".to_string()));
+                validate_object_path(source_path)?;
+                if let Some(dst) = dest_path.as_deref() {
+                    validate_object_path(dst)?;
                 }
-                target.as_deref()
+                (target.as_deref(), WorkerNeed::Any)
+            }
+            JobSpec::BtArchive {
+                hash,
+                magnet,
+                target,
+            } => {
+                if normalize_hash(hash).is_none() {
+                    return Err(MeshError::InvalidInput(
+                        "invalid 40-char hex hash".to_string(),
+                    ));
+                }
+                if !magnet.trim().starts_with("magnet:?") {
+                    return Err(MeshError::InvalidInput("invalid magnet URI".to_string()));
+                }
+                (target.as_deref(), WorkerNeed::BtCapable)
             }
         };
 
         // Remote compute offload when requested (`"auto"` or explicit peer ID).
-        if let Some(peer) = self.resolve_remote_target(target) {
+        if let Some(peer) = self.resolve_remote_target(target, need) {
             return self.dispatch_to_peer(&peer.id, &peer.url, spec).await;
         }
 
@@ -200,6 +232,7 @@ impl JobManager {
                     mgr.run_faststart_ostore(&source_path, dest_path.as_deref())
                         .await
                 }
+                JobSpec::BtArchive { hash, magnet, .. } => mgr.run_bt_archive(&hash, &magnet).await,
             };
             match res {
                 Ok(detail) => {
@@ -216,16 +249,22 @@ impl JobManager {
         Ok(rec)
     }
 
-    fn resolve_remote_target(&self, target: Option<&str>) -> Option<crate::peer::PeerSnapshot> {
+    fn resolve_remote_target(
+        &self,
+        target: Option<&str>,
+        need: WorkerNeed,
+    ) -> Option<crate::peer::PeerSnapshot> {
+        let candidates: Vec<_> = self
+            .peers
+            .healthy_peers()
+            .into_iter()
+            .filter(|p| matches!(need, WorkerNeed::Any) || p.bt_enabled)
+            .collect();
         match target {
-            Some("auto") => self.peers.best_worker(),
+            Some("auto") => crate::peer::select_best_worker(&candidates).cloned(),
             Some("local") | None => None,
             Some(peer_id) if peer_id == self.config.node_id => None,
-            Some(peer_id) => self
-                .peers
-                .healthy_peers()
-                .into_iter()
-                .find(|p| p.id == peer_id),
+            Some(peer_id) => candidates.into_iter().find(|p| p.id == peer_id),
         }
     }
 
@@ -247,6 +286,11 @@ impl JobManager {
             } => JobSpec::FaststartOstore {
                 source_path,
                 dest_path,
+                target: Some("local".to_string()),
+            },
+            JobSpec::BtArchive { hash, magnet, .. } => JobSpec::BtArchive {
+                hash,
+                magnet,
                 target: Some("local".to_string()),
             },
         };
@@ -328,6 +372,7 @@ impl JobManager {
         let rel = st
             .video_file
             .ok_or_else(|| MeshError::NotFound(format!("no video file for {hash}")))?;
+        validate_object_path(&rel)?;
 
         let src_path = self.config.bt_cache_dir.join(&rel);
         if !src_path.exists() {
@@ -351,6 +396,52 @@ impl JobManager {
         upload_res?;
 
         Ok(format!("archived to ostore:{dest_key}"))
+    }
+
+    async fn run_bt_archive(&self, raw_hash: &str, magnet: &str) -> Result<String, MeshError> {
+        let hash = normalize_hash(raw_hash)
+            .ok_or_else(|| MeshError::InvalidInput("invalid info-hash".to_string()))?;
+        let bt_url = self
+            .config
+            .bt_url
+            .as_deref()
+            .ok_or_else(|| MeshError::Internal("OMESH_BT_URL not configured".to_string()))?;
+
+        // Trigger active download in local xstream_bt.
+        let add_resp = self
+            .client
+            .post(format!("{bt_url}/torrent/add"))
+            .json(&serde_json::json!({ "magnet": magnet, "prefetch": false }))
+            .send()
+            .await
+            .map_err(|err| MeshError::Upstream(format!("xstream_bt add failed: {err}")))?;
+        if !add_resp.status().is_success() {
+            return Err(MeshError::Upstream(format!(
+                "xstream_bt add returned {}",
+                add_resp.status()
+            )));
+        }
+
+        // Poll until completion (bounded to 45 minutes).
+        for _ in 0..540_u32 {
+            let st_resp = self
+                .client
+                .get(format!("{bt_url}/torrent/status/{hash}"))
+                .send()
+                .await
+                .map_err(|err| MeshError::Upstream(format!("xstream_bt status failed: {err}")))?;
+            if st_resp.status().is_success() {
+                if let Ok(st) = st_resp.json::<BtStatus>().await {
+                    if st.progress >= 99.9 {
+                        return self.run_faststart_archive(&hash).await;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        Err(MeshError::Upstream(format!(
+            "bt_archive timed out waiting for {hash} to finish"
+        )))
     }
 
     async fn run_faststart_ostore(
@@ -478,6 +569,19 @@ async fn run_ffmpeg_faststart(src: &PathBuf, dst: &PathBuf) -> Result<(), MeshEr
             "ffmpeg faststart failed: {}",
             stderr.trim()
         )));
+    }
+    Ok(())
+}
+
+fn validate_object_path(path: &str) -> Result<(), MeshError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('/')
+    {
+        return Err(MeshError::InvalidInput(format!("unsafe path: {trimmed}")));
     }
     Ok(())
 }

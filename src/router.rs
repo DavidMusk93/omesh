@@ -67,6 +67,17 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn require_token(config: &Config, headers: &HeaderMap) -> Result<(), MeshError> {
     let Some(expected) = config.token.as_deref() else {
         return Ok(());
@@ -76,10 +87,9 @@ fn require_token(config: &Config, headers: &HeaderMap) -> Result<(), MeshError> 
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim);
-    if provided == Some(expected) {
-        Ok(())
-    } else {
-        Err(MeshError::Unauthorized)
+    match provided {
+        Some(tok) if ct_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(MeshError::Unauthorized),
     }
 }
 
@@ -167,6 +177,7 @@ async fn check_stream(
     headers: HeaderMap,
     AxumPath(raw_hash): AxumPath<String>,
 ) -> Result<Response, MeshError> {
+    require_token(&state.config, &headers)?;
     let hash = normalize_hash(&raw_hash)
         .ok_or_else(|| MeshError::InvalidInput("invalid info-hash".to_string()))?;
     let is_hop = headers.contains_key("x-omesh-hop");
@@ -196,6 +207,7 @@ async fn stream_video(
     headers: HeaderMap,
     AxumPath(raw_hash): AxumPath<String>,
 ) -> Result<Response, MeshError> {
+    require_token(&state.config, &headers)?;
     let hash = normalize_hash(&raw_hash)
         .ok_or_else(|| MeshError::InvalidInput("invalid info-hash".to_string()))?;
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());

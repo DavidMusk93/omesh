@@ -46,11 +46,11 @@ All configuration is via environment variables (see [`deploy/omesh.env.example`]
 | `GET` | `/health` | No | Node health, active job count, and free disk bytes |
 | `GET` | `/mesh/nodes` | Bearer | Fleet status and RTT snapshots of all peers |
 | `GET` | `/mesh/probe/{hash}` | Bearer | Single-hop local probe used by peers |
-| `POST` | `/mesh/jobs` | Bearer | Submit `faststart_archive` or `faststart_ostore` job (`target: "auto" \| "local" \| "<peer>"`) |
+| `POST` | `/mesh/jobs` | Bearer | Submit `faststart_archive`, `faststart_ostore`, or `bt_archive` job (`target: "auto" \| "local" \| "<peer>"`) |
 | `GET` | `/mesh/jobs` | Bearer | List known compute jobs |
 | `GET` | `/mesh/jobs/{id}` | Bearer | Inspect a single compute job |
-| `GET` | `/api/check/{hash}` | No | Tiered readiness check (`source: ostore \| peer:<id> \| local-bt \| miss`) |
-| `GET` | `/stream/{hash}` | No | Tiered HTTP Range streaming with `X-Omesh-Source` header |
+| `GET` | `/api/check/{hash}` | Bearer | Tiered readiness check (`source: ostore \| peer:<id> \| local-bt \| miss`) |
+| `GET` | `/stream/{hash}` | Bearer | Tiered HTTP Range streaming with `X-Omesh-Source` header |
 
 ## Build & Test
 
