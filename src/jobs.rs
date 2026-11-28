@@ -28,6 +28,10 @@ struct BtStatus {
     #[serde(default)]
     name: Option<String>,
     video_file: Option<String>,
+    #[serde(default)]
+    video_size: u64,
+    #[serde(default)]
+    ready: bool,
     progress: f64,
 }
 
@@ -422,8 +426,12 @@ impl JobManager {
             .bt_url
             .as_deref()
             .ok_or_else(|| MeshError::Internal("OMESH_BT_URL not configured".to_string()))?;
+        let ostore_url =
+            self.config.ostore_url.as_deref().ok_or_else(|| {
+                MeshError::Internal("OMESH_OSTORE_URL not configured".to_string())
+            })?;
 
-        // Trigger active download in local xstream_bt.
+        // 1. Trigger active magnet resolution in local xstream_bt.
         let add_resp = self
             .client
             .post(format!("{bt_url}/torrent/add"))
@@ -438,8 +446,10 @@ impl JobManager {
             )));
         }
 
-        // Poll until completion (bounded to 45 minutes).
-        for _ in 0..540_u32 {
+        // 2. Wait for torrent metadata resolution (up to 120s).
+        let mut expected_size: u64 = 0;
+        let mut already_complete = false;
+        for _ in 0..60_u32 {
             let st_resp = self
                 .client
                 .get(format!("{bt_url}/torrent/status/{hash}"))
@@ -448,16 +458,106 @@ impl JobManager {
                 .map_err(|err| MeshError::Upstream(format!("xstream_bt status failed: {err}")))?;
             if st_resp.status().is_success() {
                 if let Ok(st) = st_resp.json::<BtStatus>().await {
-                    if st.progress >= 99.9 {
-                        return self.run_faststart_archive(&hash).await;
+                    if st.ready && st.video_size > 0 {
+                        expected_size = st.video_size;
+                        already_complete = st.progress >= 99.9;
+                        break;
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        Err(MeshError::Upstream(format!(
-            "bt_archive timed out waiting for {hash} to finish"
-        )))
+        if expected_size == 0 {
+            return Err(MeshError::Upstream(format!(
+                "bt_archive timed out waiting for metadata on {hash}"
+            )));
+        }
+
+        if already_complete {
+            let res = self.run_faststart_archive(&hash).await?;
+            let _ = self
+                .client
+                .delete(format!("{bt_url}/api/cache/{hash}"))
+                .send()
+                .await;
+            return Ok(res);
+        }
+
+        // 3. Drive xstream_bt's strict on-demand FileStream from byte 0 to EOF so librqbit
+        //    pulls the full video at peer speed while protected from watermark/pause brakes.
+        fs::create_dir_all(&self.config.work_dir)
+            .await
+            .map_err(|err| MeshError::Internal(format!("create work_dir failed: {err}")))?;
+        let raw_path = self.config.work_dir.join(format!("{hash}.raw.mp4"));
+        let out_path = self.config.work_dir.join(format!("{hash}.faststart.mp4"));
+
+        let stream_resp = self
+            .client
+            .get(format!("{bt_url}/stream/{hash}"))
+            .send()
+            .await
+            .map_err(|err| MeshError::Upstream(format!("xstream_bt stream failed: {err}")))?;
+        if !stream_resp.status().is_success() {
+            return Err(MeshError::Upstream(format!(
+                "xstream_bt stream returned {}",
+                stream_resp.status()
+            )));
+        }
+
+        let mut raw_file = fs::File::create(&raw_path)
+            .await
+            .map_err(|err| MeshError::Internal(format!("create raw_path failed: {err}")))?;
+        let mut bytes_stream = stream_resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+        while let Some(chunk_res) = bytes_stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = fs::remove_file(&raw_path).await;
+                    return Err(MeshError::Upstream(format!(
+                        "bt_archive stream error: {err}"
+                    )));
+                }
+            };
+            if let Err(err) = raw_file.write_all(&chunk).await {
+                let _ = fs::remove_file(&raw_path).await;
+                return Err(MeshError::Internal(format!("write raw_path failed: {err}")));
+            }
+            downloaded = downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+        }
+        if let Err(err) = raw_file.flush().await {
+            let _ = fs::remove_file(&raw_path).await;
+            return Err(MeshError::Internal(format!("flush raw_path failed: {err}")));
+        }
+        drop(raw_file);
+
+        if downloaded < expected_size {
+            let _ = fs::remove_file(&raw_path).await;
+            return Err(MeshError::Upstream(format!(
+                "bt_archive short stream for {hash}: got {downloaded}/{expected_size} bytes"
+            )));
+        }
+
+        // 4. Lossless faststart remux + upload to primary ostore (which auto-replicates to L3).
+        let remux_res = run_ffmpeg_faststart(&raw_path, &out_path).await;
+        let _ = fs::remove_file(&raw_path).await;
+        remux_res?;
+
+        let dest_key = format!("{}/{hash}.mp4", self.config.media_prefix);
+        let upload_res = self
+            .upload_file_to_ostore(ostore_url, &dest_key, &out_path)
+            .await;
+        let _ = fs::remove_file(&out_path).await;
+        upload_res?;
+
+        // 5. Reclaim local worker BT cache now that the object is safely archived in ostore.
+        let _ = self
+            .client
+            .delete(format!("{bt_url}/api/cache/{hash}"))
+            .send()
+            .await;
+
+        Ok(format!("archived to ostore:{dest_key}"))
     }
 
     async fn run_faststart_ostore(
