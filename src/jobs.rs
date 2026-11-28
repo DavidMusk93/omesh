@@ -491,46 +491,9 @@ impl JobManager {
         let raw_path = self.config.work_dir.join(format!("{hash}.raw.mp4"));
         let out_path = self.config.work_dir.join(format!("{hash}.faststart.mp4"));
 
-        let stream_resp = self
-            .client
-            .get(format!("{bt_url}/stream/{hash}"))
-            .send()
-            .await
-            .map_err(|err| MeshError::Upstream(format!("xstream_bt stream failed: {err}")))?;
-        if !stream_resp.status().is_success() {
-            return Err(MeshError::Upstream(format!(
-                "xstream_bt stream returned {}",
-                stream_resp.status()
-            )));
-        }
-
-        let mut raw_file = fs::File::create(&raw_path)
-            .await
-            .map_err(|err| MeshError::Internal(format!("create raw_path failed: {err}")))?;
-        let mut bytes_stream = stream_resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        while let Some(chunk_res) = bytes_stream.next().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = fs::remove_file(&raw_path).await;
-                    return Err(MeshError::Upstream(format!(
-                        "bt_archive stream error: {err}"
-                    )));
-                }
-            };
-            if let Err(err) = raw_file.write_all(&chunk).await {
-                let _ = fs::remove_file(&raw_path).await;
-                return Err(MeshError::Internal(format!("write raw_path failed: {err}")));
-            }
-            downloaded = downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-        }
-        if let Err(err) = raw_file.flush().await {
-            let _ = fs::remove_file(&raw_path).await;
-            return Err(MeshError::Internal(format!("flush raw_path failed: {err}")));
-        }
-        drop(raw_file);
-
+        let downloaded = self
+            .pull_bt_stream_to_file(bt_url, &hash, &raw_path)
+            .await?;
         if downloaded < expected_size {
             let _ = fs::remove_file(&raw_path).await;
             return Err(MeshError::Upstream(format!(
@@ -558,6 +521,53 @@ impl JobManager {
             .await;
 
         Ok(format!("archived to ostore:{dest_key}"))
+    }
+
+    async fn pull_bt_stream_to_file(
+        &self,
+        bt_url: &str,
+        hash: &str,
+        raw_path: &Path,
+    ) -> Result<u64, MeshError> {
+        let stream_resp = self
+            .client
+            .get(format!("{bt_url}/stream/{hash}"))
+            .send()
+            .await
+            .map_err(|err| MeshError::Upstream(format!("xstream_bt stream failed: {err}")))?;
+        if !stream_resp.status().is_success() {
+            return Err(MeshError::Upstream(format!(
+                "xstream_bt stream returned {}",
+                stream_resp.status()
+            )));
+        }
+
+        let mut raw_file = fs::File::create(raw_path)
+            .await
+            .map_err(|err| MeshError::Internal(format!("create raw_path failed: {err}")))?;
+        let mut bytes_stream = stream_resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+        while let Some(chunk_res) = bytes_stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = fs::remove_file(raw_path).await;
+                    return Err(MeshError::Upstream(format!(
+                        "bt_archive stream error: {err}"
+                    )));
+                }
+            };
+            if let Err(err) = raw_file.write_all(&chunk).await {
+                let _ = fs::remove_file(raw_path).await;
+                return Err(MeshError::Internal(format!("write raw_path failed: {err}")));
+            }
+            downloaded = downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+        }
+        if let Err(err) = raw_file.flush().await {
+            let _ = fs::remove_file(raw_path).await;
+            return Err(MeshError::Internal(format!("flush raw_path failed: {err}")));
+        }
+        Ok(downloaded)
     }
 
     async fn run_faststart_ostore(
