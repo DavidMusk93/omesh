@@ -25,6 +25,8 @@ enum WorkerNeed {
 
 #[derive(Deserialize)]
 struct BtStatus {
+    #[serde(default)]
+    name: Option<String>,
     video_file: Option<String>,
     progress: f64,
 }
@@ -374,13 +376,27 @@ impl JobManager {
             .ok_or_else(|| MeshError::NotFound(format!("no video file for {hash}")))?;
         validate_object_path(&rel)?;
 
-        let src_path = self.config.bt_cache_dir.join(&rel);
-        if !src_path.exists() {
+        let direct = self.config.bt_cache_dir.join(&rel);
+        let src_path = if direct.exists() {
+            direct
+        } else if let Some(name) = st.name.as_deref() {
+            validate_object_path(name)?;
+            let nested = self.config.bt_cache_dir.join(name).join(&rel);
+            if nested.exists() {
+                nested
+            } else {
+                return Err(MeshError::NotFound(format!(
+                    "local video missing at {} and {}",
+                    direct.display(),
+                    nested.display()
+                )));
+            }
+        } else {
             return Err(MeshError::NotFound(format!(
                 "local video missing at {}",
-                src_path.display()
+                direct.display()
             )));
-        }
+        };
 
         fs::create_dir_all(&self.config.work_dir)
             .await
