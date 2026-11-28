@@ -1,6 +1,11 @@
 //! Axum HTTP router for `omesh` HTTP Range CDN streaming, peer probing, and compute jobs.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Body,
@@ -157,12 +162,71 @@ async fn get_job(
         .ok_or_else(|| MeshError::NotFound(format!("job {id} not found")))
 }
 
+/// Short TTL for caching `ostore` 404 misses so repeated HTTP Range requests on an unarchived
+/// live torrent do not pay an extra `ostore` round-trip on every media chunk.
+const OSTORE_MISS_TTL: Duration = Duration::from_secs(30);
+
+/// Whether peer selection requires the requested byte offset to already be cached on the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerMatchMode {
+    /// Accept any peer that has `head_ready` (preferring one with `offset_cached`).
+    AnyReady,
+    /// Only route to a peer that already has the requested byte offset cached on disk.
+    ExactOffset,
+}
+
+fn ostore_miss_map() -> &'static RwLock<HashMap<String, Instant>> {
+    static MAP: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn ostore_miss_key(ostore_url: &str, hash: &str) -> String {
+    format!("{ostore_url}|{hash}")
+}
+
+fn is_ostore_miss_cached(ostore_url: &str, hash: &str) -> bool {
+    let key = ostore_miss_key(ostore_url, hash);
+    ostore_miss_map()
+        .read()
+        .ok()
+        .and_then(|map| map.get(&key).copied())
+        .is_some_and(|ts| ts.elapsed() < OSTORE_MISS_TTL)
+}
+
+fn record_ostore_miss(ostore_url: &str, hash: &str) {
+    let key = ostore_miss_key(ostore_url, hash);
+    if let Ok(mut map) = ostore_miss_map().write() {
+        if map.len() > 2048 {
+            map.retain(|_, ts| ts.elapsed() < OSTORE_MISS_TTL);
+        }
+        map.insert(key, Instant::now());
+    }
+}
+
+fn clear_ostore_miss(ostore_url: &str, hash: &str) {
+    let key = ostore_miss_key(ostore_url, hash);
+    if let Ok(mut map) = ostore_miss_map().write() {
+        map.remove(&key);
+    }
+}
+
 async fn submit_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(spec): Json<JobSpec>,
 ) -> Result<Json<JobRecord>, MeshError> {
     require_token(&state.config, &headers)?;
+    if let Some(ostore_url) = state.config.ostore_url.as_deref() {
+        let hash = match &spec {
+            JobSpec::FaststartArchive { hash, .. } | JobSpec::BtArchive { hash, .. } => {
+                Some(hash.as_str())
+            }
+            JobSpec::FaststartOstore { .. } => None,
+        };
+        if let Some(raw) = hash.and_then(normalize_hash) {
+            clear_ostore_miss(ostore_url, &raw);
+        }
+    }
     let rec = state.jobs.submit(spec).await?;
     Ok(Json(rec))
 }
@@ -250,26 +314,32 @@ async fn stream_video(
 
     // 1. Try ostore CDN directly (30+ MB/s HTTP Range, zero BT overhead).
     if let Some(ostore_url) = state.config.ostore_url.as_deref() {
-        let key = format!("{}/{hash}.mp4", state.config.media_prefix);
-        let url = format!("{ostore_url}/api/files/{key}");
-        let mut req = state.client.get(&url);
-        if let Some(tok) = &state.config.ostore_token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(r) = range_hdr {
-            req = req.header(header::RANGE, r);
-        }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
-                debug!(hash = %hash, "serving stream from ostore CDN");
-                return Ok(proxy_stream_response(resp, "ostore"));
+        if !is_ostore_miss_cached(ostore_url, &hash) {
+            let key = format!("{}/{hash}.mp4", state.config.media_prefix);
+            let url = format!("{ostore_url}/api/files/{key}");
+            let mut req = state.client.get(&url);
+            if let Some(tok) = &state.config.ostore_token {
+                req = req.bearer_auth(tok);
+            }
+            if let Some(r) = range_hdr {
+                req = req.header(header::RANGE, r);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
+                    debug!(hash = %hash, "serving stream from ostore CDN");
+                    return Ok(proxy_stream_response(resp, "ostore"));
+                }
+                if resp.status() == StatusCode::NOT_FOUND {
+                    record_ostore_miss(ostore_url, &hash);
+                }
             }
         }
     }
 
-    // 2. Offset-aware routing across local BT and 4-5ms peer edge nodes.
+    // 2. Offset-aware routing across local BT and 3-5ms peer edge nodes.
     if !is_hop && !state.peers.healthy_peers().is_empty() {
         let local_ready = probe_local_bt(&state, &hash, range_start).await;
+        let local_head_ready = local_ready.as_ref().is_some_and(|d| d.head_ready);
         let local_has_bytes = local_ready.as_ref().is_some_and(|d| {
             if range_start.is_some() {
                 d.offset_cached
@@ -278,7 +348,14 @@ async fn stream_video(
             }
         });
         if !local_has_bytes {
-            if let Some((peer_id, peer_url)) = find_best_peer(&state, &hash, range_start).await {
+            let match_mode = if local_head_ready && range_start.is_some() {
+                PeerMatchMode::ExactOffset
+            } else {
+                PeerMatchMode::AnyReady
+            };
+            if let Some((peer_id, peer_url)) =
+                find_best_peer(&state, &hash, range_start, match_mode).await
+            {
                 let url = format!("{peer_url}/stream/{hash}");
                 let mut req = state.client.get(&url).header("x-omesh-hop", "1");
                 if let Some(tok) = &state.config.token {
@@ -486,6 +563,7 @@ async fn find_best_peer(
     state: &AppState,
     hash: &str,
     offset: Option<u64>,
+    match_mode: PeerMatchMode,
 ) -> Option<(String, String)> {
     let peers = state.peers.healthy_peers();
     if peers.is_empty() {
@@ -522,7 +600,7 @@ async fn find_best_peer(
             if offset.is_none() || off_ok {
                 return Some((id, url));
             }
-            if fallback.is_none() {
+            if matches!(match_mode, PeerMatchMode::AnyReady) && fallback.is_none() {
                 fallback = Some((id, url));
             }
         }

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::warn;
 
 use crate::{
     config::{normalize_hash, Config},
@@ -163,11 +163,11 @@ pub async fn fanout_to_peers(
             match http.send().await {
                 Ok(r) if r.status().is_success() => true,
                 Ok(r) => {
-                    debug!(peer = %peer.id, status = %r.status(), "peer bt fanout rejected");
+                    warn!(peer = %peer.id, status = %r.status(), "peer bt fanout rejected");
                     false
                 }
                 Err(err) => {
-                    debug!(peer = %peer.id, error = %err, "peer bt fanout failed");
+                    warn!(peer = %peer.id, error = %err, "peer bt fanout failed");
                     false
                 }
             }
