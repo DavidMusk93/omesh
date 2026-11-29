@@ -608,7 +608,7 @@ async fn find_best_peer(
     fallback
 }
 
-fn free_disk_for_path(path: &Path) -> u64 {
+pub(crate) fn free_disk_for_path(path: &Path) -> u64 {
     let probe = if path.exists() { path } else { Path::new("/") };
     let output = std::process::Command::new("df")
         .arg("-B1")
