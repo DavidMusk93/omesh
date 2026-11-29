@@ -268,22 +268,26 @@ impl JobManager {
             .collect();
         match target {
             Some("auto") => {
-                let best_peer = crate::peer::select_best_worker(&candidates).cloned();
-                let local_eligible = matches!(need, WorkerNeed::Any)
-                    || self.config.bt_url.is_some();
+                let best_peer = crate::peer::select_best_worker_with_headroom(&candidates).cloned();
+                let local_eligible =
+                    matches!(need, WorkerNeed::Any) || self.config.bt_url.is_some();
                 if local_eligible {
                     let local_active = self.active_count();
                     let local_free = crate::router::free_disk_for_path(&self.config.work_dir);
-                    let min_free = 10 * 1024 * 1024 * 1024_u64;
-                    if local_free >= min_free {
+                    if crate::peer::has_job_capacity(local_active, local_free) {
                         match &best_peer {
                             None => return None,
-                            Some(peer) if local_active <= peer.active_jobs => return None,
+                            Some(peer)
+                                if (local_active, std::cmp::Reverse(local_free))
+                                    <= (peer.active_jobs, std::cmp::Reverse(peer.free_disk_bytes)) =>
+                            {
+                                return None;
+                            }
                             Some(_) => {}
                         }
                     }
                 }
-                best_peer
+                best_peer.or_else(|| crate::peer::select_best_worker(&candidates).cloned())
             }
             Some("local") | None => None,
             Some(peer_id) if peer_id == self.config.node_id => None,

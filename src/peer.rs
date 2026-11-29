@@ -179,6 +179,23 @@ async fn probe_one(client: &Client, spec: &PeerSpec) -> PeerSnapshot {
     }
 }
 
+/// Minimum free disk space required per concurrent `bt_archive` / `faststart` job (15 GiB:
+/// raw download + lossless `faststart` remux copy).
+pub const JOB_DISK_HEADROOM_BYTES: u64 = 15 * 1024 * 1024 * 1024;
+
+/// Return `true` when a node with `active_jobs` and `free_disk_bytes` has disk headroom
+/// to accept another compute/archive job without risking ENOSPC.
+///
+/// Nodes with 15-29 GiB free are capped at 1 concurrent job; nodes with >= 30 GiB free
+/// may run 2+ concurrent jobs.
+#[must_use]
+pub const fn has_job_capacity(active_jobs: usize, free_disk_bytes: u64) -> bool {
+    if free_disk_bytes < JOB_DISK_HEADROOM_BYTES {
+        return false;
+    }
+    active_jobs == 0 || free_disk_bytes >= JOB_DISK_HEADROOM_BYTES.saturating_mul(2)
+}
+
 /// Pure deterministic scheduler: pick the best healthy worker for compute offload.
 ///
 /// Prefers fewer active jobs, then larger free disk space, then lower RTT, then lexicographic ID.
@@ -190,6 +207,21 @@ pub fn select_best_worker(peers: &[PeerSnapshot]) -> Option<&PeerSnapshot> {
             .then_with(|| a.rtt_ms.cmp(&b.rtt_ms))
             .then_with(|| a.id.cmp(&b.id))
     })
+}
+
+/// Load- and disk-aware scheduler: pick the best healthy worker that satisfies
+/// [`has_job_capacity`] (at least 15 GiB free for 1st job, 30 GiB free for 2nd+).
+pub fn select_best_worker_with_headroom(peers: &[PeerSnapshot]) -> Option<&PeerSnapshot> {
+    peers
+        .iter()
+        .filter(|p| p.healthy && has_job_capacity(p.active_jobs, p.free_disk_bytes))
+        .min_by(|a, b| {
+            a.active_jobs
+                .cmp(&b.active_jobs)
+                .then_with(|| b.free_disk_bytes.cmp(&a.free_disk_bytes))
+                .then_with(|| a.rtt_ms.cmp(&b.rtt_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        })
 }
 
 #[cfg(test)]
@@ -242,5 +274,21 @@ mod tests {
     fn returns_none_when_no_healthy_peers() {
         let peers = vec![mk("rn", Health::Down, 0, 25, 2)];
         assert!(select_best_worker(&peers).is_none(), "no healthy worker");
+    }
+
+    #[test]
+    fn headroom_scheduler_caps_small_disk_nodes_to_one_job() {
+        assert!(!has_job_capacity(0, 14 * 1024 * 1024 * 1024));
+        assert!(has_job_capacity(0, 16 * 1024 * 1024 * 1024));
+        assert!(!has_job_capacity(1, 20 * 1024 * 1024 * 1024));
+        assert!(has_job_capacity(1, 32 * 1024 * 1024 * 1024));
+
+        let peers = vec![
+            mk("cc2", Health::Up, 1, 18, 2), // already at 1-job cap for <30 GiB
+            mk("rn", Health::Up, 1, 35, 5),  // >=30 GiB, can take 2nd job
+        ];
+        let picked =
+            select_best_worker_with_headroom(&peers).expect("rn has headroom for 2nd job");
+        assert_eq!(picked.id, "rn");
     }
 }
