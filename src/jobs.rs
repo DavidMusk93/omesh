@@ -503,11 +503,11 @@ impl JobManager {
             })?;
 
         self.update_job(job_id, JobState::Running, "fetching metadata");
-        // 1. Trigger active magnet resolution in local xstream_bt (bounded 30s timeout).
+        // 1. Trigger active magnet resolution in local xstream_bt (120s timeout for cold DHT metadata).
         let add_resp = self
             .client
             .post(format!("{bt_url}/torrent/add"))
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(120))
             .json(&serde_json::json!({ "magnet": magnet, "prefetch": false }))
             .send()
             .await
@@ -628,13 +628,13 @@ impl JobManager {
         let mut bytes_stream = stream_resp.bytes_stream();
         let mut downloaded: u64 = 0;
         let mut last_reported_pct: u64 = 0;
-        let stall_timeout = std::time::Duration::from_secs(180);
+        let stall_timeout = std::time::Duration::from_secs(300);
         loop {
             let Ok(next_item) = tokio::time::timeout(stall_timeout, bytes_stream.next()).await
             else {
                 let _ = fs::remove_file(raw_path).await;
                 return Err(MeshError::Upstream(format!(
-                    "bt_archive stalled for 180s at {downloaded}/{expected_size} bytes on {hash}"
+                    "bt_archive stalled for 300s at {downloaded}/{expected_size} bytes on {hash}"
                 )));
             };
             let Some(chunk_res) = next_item else {
