@@ -13,7 +13,7 @@ use std::{
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::{fs, io::AsyncWriteExt, process::Command};
+use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Semaphore};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
@@ -101,6 +101,9 @@ pub struct JobRecord {
     pub id: String,
     /// Node that accepted or executed the job.
     pub node_id: String,
+    /// Optional 40-char hex info-hash associated with this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
     /// Current lifecycle state.
     pub state: JobState,
     /// Human-readable summary or output object path.
@@ -119,17 +122,30 @@ pub struct JobManager {
     peers: PeerRegistry,
     next_id: Arc<AtomicU64>,
     jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
+    worker_sem: Arc<Semaphore>,
 }
 
 impl JobManager {
-    /// Construct a new [`JobManager`].
+    /// Construct a new [`JobManager`] with a disk-aware concurrency semaphore.
     pub fn new(config: Arc<Config>, client: Client, peers: PeerRegistry) -> Self {
+        let default_permits = if crate::router::free_disk_for_path(&config.work_dir)
+            >= crate::peer::JOB_DISK_HEADROOM_BYTES.saturating_mul(2)
+        {
+            2
+        } else {
+            1
+        };
+        let permits = std::env::var("OMESH_MAX_CONCURRENT_JOBS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_permits, |n| n.clamp(1, 4));
         Self {
             config,
             client,
             peers,
             next_id: Arc::new(AtomicU64::new(1)),
             jobs: Arc::new(RwLock::new(HashMap::new())),
+            worker_sem: Arc::new(Semaphore::new(permits)),
         }
     }
 
@@ -209,14 +225,27 @@ impl JobManager {
             return self.dispatch_to_peer(&peer.id, &peer.url, spec).await;
         }
 
+        let job_hash = match &spec {
+            JobSpec::FaststartArchive { hash, .. } | JobSpec::BtArchive { hash, .. } => {
+                normalize_hash(hash)
+            }
+            JobSpec::FaststartOstore { .. } => None,
+        };
+
+        // Deduplicate if the same hash is already queued or running locally.
+        if let Some(existing) = job_hash.as_deref().and_then(|h| self.find_active_by_hash(h)) {
+            return Ok(existing);
+        }
+
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let now = unix_now();
         let id = format!("{}-{now}-{seq}", self.config.node_id);
         let rec = JobRecord {
             id: id.clone(),
             node_id: self.config.node_id.clone(),
+            hash: job_hash,
             state: JobState::Queued,
-            detail: "queued".to_string(),
+            detail: "queued (waiting for slot)".to_string(),
             created_at: now,
             updated_at: now,
         };
@@ -227,7 +256,10 @@ impl JobManager {
         let mgr = self.clone();
         let job_id = id;
         tokio::spawn(async move {
-            mgr.update_job(&job_id, JobState::Running, "running");
+            let Ok(_permit) = Arc::clone(&mgr.worker_sem).acquire_owned().await else {
+                return;
+            };
+            mgr.update_job(&job_id, JobState::Running, "starting");
             let res = match spec {
                 JobSpec::FaststartArchive { hash, .. } => mgr.run_faststart_archive(&hash).await,
                 JobSpec::FaststartOstore {
@@ -238,7 +270,9 @@ impl JobManager {
                     mgr.run_faststart_ostore(&source_path, dest_path.as_deref())
                         .await
                 }
-                JobSpec::BtArchive { hash, magnet, .. } => mgr.run_bt_archive(&hash, &magnet).await,
+                JobSpec::BtArchive { hash, magnet, .. } => {
+                    mgr.run_bt_archive(&job_id, &hash, &magnet).await
+                }
             };
             match res {
                 Ok(detail) => {
@@ -253,6 +287,17 @@ impl JobManager {
         });
 
         Ok(rec)
+    }
+
+    fn find_active_by_hash(&self, hash: &str) -> Option<JobRecord> {
+        self.jobs.read().ok().and_then(|map| {
+            map.values()
+                .find(|j| {
+                    j.hash.as_deref() == Some(hash)
+                        && matches!(j.state, JobState::Queued | JobState::Running)
+                })
+                .cloned()
+        })
     }
 
     fn resolve_remote_target(
@@ -439,7 +484,12 @@ impl JobManager {
         Ok(format!("archived to ostore:{dest_key}"))
     }
 
-    async fn run_bt_archive(&self, raw_hash: &str, magnet: &str) -> Result<String, MeshError> {
+    async fn run_bt_archive(
+        &self,
+        job_id: &str,
+        raw_hash: &str,
+        magnet: &str,
+    ) -> Result<String, MeshError> {
         let hash = normalize_hash(raw_hash)
             .ok_or_else(|| MeshError::InvalidInput("invalid info-hash".to_string()))?;
         let bt_url = self
@@ -452,6 +502,7 @@ impl JobManager {
                 MeshError::Internal("OMESH_OSTORE_URL not configured".to_string())
             })?;
 
+        self.update_job(job_id, JobState::Running, "fetching metadata");
         // 1. Trigger active magnet resolution in local xstream_bt.
         let add_resp = self
             .client
@@ -467,10 +518,10 @@ impl JobManager {
             )));
         }
 
-        // 2. Wait for torrent metadata resolution (up to 120s).
+        // 2. Wait for torrent metadata resolution (up to 180s).
         let mut expected_size: u64 = 0;
         let mut already_complete = false;
-        for _ in 0..60_u32 {
+        for _ in 0..90_u32 {
             let st_resp = self
                 .client
                 .get(format!("{bt_url}/torrent/status/{hash}"))
@@ -495,6 +546,7 @@ impl JobManager {
         }
 
         if already_complete {
+            self.update_job(job_id, JobState::Running, "remuxing faststart");
             let res = self.run_faststart_archive(&hash).await?;
             let _ = self
                 .client
@@ -512,8 +564,9 @@ impl JobManager {
         let raw_path = self.config.work_dir.join(format!("{hash}.raw.mp4"));
         let out_path = self.config.work_dir.join(format!("{hash}.faststart.mp4"));
 
+        self.update_job(job_id, JobState::Running, "downloading (0%)");
         let downloaded = self
-            .pull_bt_stream_to_file(bt_url, &hash, &raw_path)
+            .pull_bt_stream_to_file(job_id, bt_url, &hash, &raw_path, expected_size)
             .await?;
         if downloaded < expected_size {
             let _ = fs::remove_file(&raw_path).await;
@@ -523,10 +576,12 @@ impl JobManager {
         }
 
         // 4. Lossless faststart remux + upload to primary ostore (which auto-replicates to L3).
+        self.update_job(job_id, JobState::Running, "remuxing faststart");
         let remux_res = run_ffmpeg_faststart(&raw_path, &out_path).await;
         let _ = fs::remove_file(&raw_path).await;
         remux_res?;
 
+        self.update_job(job_id, JobState::Running, "uploading to ostore");
         let dest_key = format!("{}/{hash}.mp4", self.config.media_prefix);
         let upload_res = self
             .upload_file_to_ostore(ostore_url, &dest_key, &out_path)
@@ -546,9 +601,11 @@ impl JobManager {
 
     async fn pull_bt_stream_to_file(
         &self,
+        job_id: &str,
         bt_url: &str,
         hash: &str,
         raw_path: &Path,
+        expected_size: u64,
     ) -> Result<u64, MeshError> {
         let stream_resp = self
             .client
@@ -568,6 +625,7 @@ impl JobManager {
             .map_err(|err| MeshError::Internal(format!("create raw_path failed: {err}")))?;
         let mut bytes_stream = stream_resp.bytes_stream();
         let mut downloaded: u64 = 0;
+        let mut last_reported_pct: u64 = 0;
         while let Some(chunk_res) = bytes_stream.next().await {
             let chunk = match chunk_res {
                 Ok(c) => c,
@@ -583,6 +641,12 @@ impl JobManager {
                 return Err(MeshError::Internal(format!("write raw_path failed: {err}")));
             }
             downloaded = downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+            if let Some(pct) = downloaded.saturating_mul(100).checked_div(expected_size) {
+                if pct >= last_reported_pct.saturating_add(2) || pct == 100 {
+                    last_reported_pct = pct;
+                    self.update_job(job_id, JobState::Running, format!("downloading ({pct}%)"));
+                }
+            }
         }
         if let Err(err) = raw_file.flush().await {
             let _ = fs::remove_file(raw_path).await;
