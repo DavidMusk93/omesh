@@ -667,11 +667,18 @@ impl JobManager {
         raw_path: &Path,
         expected_size: u64,
     ) -> Result<u64, MeshError> {
-        let stream_resp = self
-            .client
-            .get(format!("{bt_url}/stream/{hash}"))
-            .send()
-            .await
+        let stall_timeout = std::time::Duration::from_secs(300);
+        let Ok(send_res) = tokio::time::timeout(
+            stall_timeout,
+            self.client.get(format!("{bt_url}/stream/{hash}")).send(),
+        )
+        .await
+        else {
+            return Err(MeshError::Upstream(format!(
+                "bt_archive stalled for 300s at 0/{expected_size} bytes on {hash}"
+            )));
+        };
+        let stream_resp = send_res
             .map_err(|err| MeshError::Upstream(format!("xstream_bt stream failed: {err}")))?;
         if !stream_resp.status().is_success() {
             return Err(MeshError::Upstream(format!(
@@ -686,7 +693,6 @@ impl JobManager {
         let mut bytes_stream = stream_resp.bytes_stream();
         let mut downloaded: u64 = 0;
         let mut last_reported_pct: u64 = 0;
-        let stall_timeout = std::time::Duration::from_secs(300);
         loop {
             let Ok(next_item) = tokio::time::timeout(stall_timeout, bytes_stream.next()).await
             else {
