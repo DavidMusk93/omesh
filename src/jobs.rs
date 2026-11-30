@@ -125,9 +125,37 @@ pub struct JobManager {
     worker_sem: Arc<Semaphore>,
 }
 
+/// Terminal (`Done`/`Failed`) job records older than this TTL are pruned from memory.
+const TERMINAL_JOB_TTL_SECS: u64 = 7200;
+
+/// Remove leftover `.raw.mp4` / `.faststart.mp4` temp files in `work_dir` after a crash or restart.
+fn sweep_stale_work_dir(work_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(work_dir) else {
+        return;
+    };
+    let mut removed = 0_u64;
+    let mut bytes_freed = 0_u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.ends_with(".raw.mp4") || s.ends_with(".faststart.mp4") {
+            let sz = entry.metadata().map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                removed = removed.saturating_add(1);
+                bytes_freed = bytes_freed.saturating_add(sz);
+            }
+        }
+    }
+    if removed > 0 {
+        info!(removed, bytes_freed, dir = %work_dir.display(), "swept stale omesh work_dir temp files at startup");
+    }
+}
+
 impl JobManager {
     /// Construct a new [`JobManager`] with a disk-aware concurrency semaphore.
     pub fn new(config: Arc<Config>, client: Client, peers: PeerRegistry) -> Self {
+        sweep_stale_work_dir(&config.work_dir);
         let default_permits = if crate::router::free_disk_for_path(&config.work_dir)
             >= crate::peer::JOB_DISK_HEADROOM_BYTES.saturating_mul(2)
         {
@@ -158,8 +186,9 @@ impl JobManager {
         })
     }
 
-    /// Return all known job records ordered newest first.
+    /// Return all known job records ordered newest first (pruning expired terminal records).
     pub fn list(&self) -> Vec<JobRecord> {
+        self.prune_expired_jobs();
         let mut out: Vec<JobRecord> = self
             .jobs
             .read()
@@ -170,6 +199,15 @@ impl JobManager {
                 .then_with(|| b.id.cmp(&a.id))
         });
         out
+    }
+
+    fn prune_expired_jobs(&self) {
+        let cutoff = unix_now().saturating_sub(TERMINAL_JOB_TTL_SECS);
+        if let Ok(mut map) = self.jobs.write() {
+            map.retain(|_, j| {
+                !matches!(j.state, JobState::Done | JobState::Failed) || j.updated_at >= cutoff
+            });
+        }
     }
 
     /// Look up a single job by ID.
@@ -249,9 +287,7 @@ impl JobManager {
             created_at: now,
             updated_at: now,
         };
-        if let Ok(mut map) = self.jobs.write() {
-            map.insert(id.clone(), rec.clone());
-        }
+        self.insert_job(rec.clone());
 
         let mgr = self.clone();
         let job_id = id;
@@ -287,6 +323,17 @@ impl JobManager {
         });
 
         Ok(rec)
+    }
+
+    fn insert_job(&self, rec: JobRecord) {
+        if let Ok(mut map) = self.jobs.write() {
+            if let Some(ref h) = rec.hash {
+                map.retain(|_, j| {
+                    !(j.state == JobState::Failed && j.hash.as_deref() == Some(h.as_str()))
+                });
+            }
+            map.insert(rec.id.clone(), rec);
+        }
     }
 
     fn find_active_by_hash(&self, hash: &str) -> Option<JobRecord> {
@@ -542,6 +589,7 @@ impl JobManager {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         if expected_size == 0 {
+            self.reclaim_worker_bt(bt_url, &hash).await;
             return Err(MeshError::Upstream(format!(
                 "bt_archive timed out waiting for metadata on {hash}"
             )));
@@ -549,13 +597,9 @@ impl JobManager {
 
         if already_complete {
             self.update_job(job_id, JobState::Running, "remuxing faststart");
-            let res = self.run_faststart_archive(&hash).await?;
-            let _ = self
-                .client
-                .delete(format!("{bt_url}/api/cache/{hash}"))
-                .send()
-                .await;
-            return Ok(res);
+            let res = self.run_faststart_archive(&hash).await;
+            self.reclaim_worker_bt(bt_url, &hash).await;
+            return res;
         }
 
         // 3. Drive xstream_bt's strict on-demand FileStream from byte 0 to EOF so librqbit
@@ -567,11 +611,19 @@ impl JobManager {
         let out_path = self.config.work_dir.join(format!("{hash}.faststart.mp4"));
 
         self.update_job(job_id, JobState::Running, "downloading (0%)");
-        let downloaded = self
+        let downloaded = match self
             .pull_bt_stream_to_file(job_id, bt_url, &hash, &raw_path, expected_size)
-            .await?;
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                self.reclaim_worker_bt(bt_url, &hash).await;
+                return Err(err);
+            }
+        };
         if downloaded < expected_size {
             let _ = fs::remove_file(&raw_path).await;
+            self.reclaim_worker_bt(bt_url, &hash).await;
             return Err(MeshError::Upstream(format!(
                 "bt_archive short stream for {hash}: got {downloaded}/{expected_size} bytes"
             )));
@@ -581,7 +633,10 @@ impl JobManager {
         self.update_job(job_id, JobState::Running, "remuxing faststart");
         let remux_res = run_ffmpeg_faststart(&raw_path, &out_path).await;
         let _ = fs::remove_file(&raw_path).await;
-        remux_res?;
+        if let Err(err) = remux_res {
+            self.reclaim_worker_bt(bt_url, &hash).await;
+            return Err(err);
+        }
 
         self.update_job(job_id, JobState::Running, "uploading to ostore");
         let dest_key = format!("{}/{hash}.mp4", self.config.media_prefix);
@@ -589,16 +644,19 @@ impl JobManager {
             .upload_file_to_ostore(ostore_url, &dest_key, &out_path)
             .await;
         let _ = fs::remove_file(&out_path).await;
+        self.reclaim_worker_bt(bt_url, &hash).await;
         upload_res?;
 
-        // 5. Reclaim local worker BT cache now that the object is safely archived in ostore.
+        Ok(format!("archived to ostore:{dest_key}"))
+    }
+
+    async fn reclaim_worker_bt(&self, bt_url: &str, hash: &str) {
         let _ = self
             .client
             .delete(format!("{bt_url}/api/cache/{hash}"))
+            .timeout(std::time::Duration::from_secs(10))
             .send()
             .await;
-
-        Ok(format!("archived to ostore:{dest_key}"))
     }
 
     async fn pull_bt_stream_to_file(
